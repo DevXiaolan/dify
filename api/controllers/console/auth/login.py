@@ -1,6 +1,8 @@
-from typing import cast
+import os
+from typing import Optional, cast
 
 import flask_login
+import requests
 from flask import request
 from flask_restx import Resource, reqparse
 
@@ -232,6 +234,73 @@ class EmailCodeLoginApi(Resource):
         return {"result": "success", "data": token_pair.model_dump()}
 
 
+def _get_email_from_eteams_token(eteams_token: str) -> Optional[str]:
+    """Resolve email from Eteams token via external verification endpoint.
+
+    The endpoint URL is read from environment variable `ETEAMS_VERIFY_URL`.
+    It will be called with POST method and eteams_token as query parameter.
+    The response is expected to be JSON object with an `email` field.
+    """
+    verify_url = os.environ.get("ETEAMS_VERIFY_URL")
+    if not verify_url:
+        return None
+
+    try:
+        resp = requests.post(verify_url, params={"eteams_token": eteams_token}, timeout=5)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        account = data.get("email") or data.get("mobile")
+        if not isinstance(account, str) or not account:
+            return None
+        return account
+    except (requests.RequestException, ValueError):
+        return None
+
+
+class EteamsTokenLoginApi(Resource):
+    @setup_required
+    def post(self):
+        parser = reqparse.RequestParser()
+        parser.add_argument("eteams_token", type=str, required=True, location="json")
+        args = parser.parse_args()
+
+        eteams_token: str = args["eteams_token"]
+        email_from_token = _get_email_from_eteams_token(eteams_token)
+        if not email_from_token:
+            raise InvalidTokenError()
+
+        # 查找第一个创建的账户（管理员账户）
+        from extensions.ext_database import db
+        from models.account import Account
+
+        admin_account = db.session.query(Account).order_by(Account.created_at.asc()).first()
+        if not admin_account:
+            raise InvalidTokenError("No admin account found in system")
+        # 确保管理员账户有正确的工作空间设置
+        tenants = TenantService.get_join_tenants(admin_account)
+        if not tenants:
+            print(tenants, "tenants")
+            # 如果管理员账户没有工作空间，创建一个
+            workspaces = FeatureService.get_system_features().license.workspaces
+            if not workspaces.is_available():
+                raise WorkspacesLimitExceeded()
+            if not FeatureService.get_system_features().is_allow_create_workspace:
+                raise NotAllowedCreateWorkspace()
+            else:
+                new_tenant = TenantService.create_tenant(f"{admin_account.name}'s Workspace")
+                TenantService.create_tenant_member(new_tenant, admin_account, role="owner")
+                admin_account.current_tenant = new_tenant
+                tenant_was_created.send(new_tenant)
+        else:
+            # 设置为第一个工作空间
+            admin_account.current_tenant = tenants[0]
+
+        token_pair = AccountService.login(admin_account, ip_address=extract_remote_ip(request))
+        AccountService.reset_login_error_rate_limit(admin_account.email)
+        return {"result": "success", "data": token_pair.model_dump()}
+
+
 class RefreshTokenApi(Resource):
     def post(self):
         parser = reqparse.RequestParser()
@@ -251,3 +320,4 @@ api.add_resource(EmailCodeLoginSendEmailApi, "/email-code-login")
 api.add_resource(EmailCodeLoginApi, "/email-code-login/validity")
 api.add_resource(ResetPasswordSendEmailApi, "/reset-password")
 api.add_resource(RefreshTokenApi, "/refresh-token")
+api.add_resource(EteamsTokenLoginApi, "/login/fastpass")
